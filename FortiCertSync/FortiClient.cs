@@ -1,4 +1,4 @@
-﻿using System.Net.Http.Headers;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -17,7 +17,10 @@ internal sealed class FortiClient
     private FortiClient(HttpClient h, string baseUrl)
     { _http = h; _baseUrl = baseUrl; }
 
-    internal sealed record FortiCert(string Name, string Subject, DateTime ValidToUtc, string IssuerCn, string IssuerO);
+    internal sealed record FortiCert(
+        string Name, string Subject, DateTime NotBeforeUtc, DateTime ValidToUtc,
+        string Fingerprint, string SerialNumber, string IssuerRaw,
+        string Source, string Range, bool Exists, bool IsCa, bool IsLocalCa, string Type, string Status);
     internal sealed record UsageRef(string Path, string Name, string Mkey, string Attribute, bool IsTable);
 
     public static async Task<FortiClient> CreateAsync(Ini.Section forti, string iniPath)
@@ -45,129 +48,56 @@ internal sealed class FortiClient
         return new FortiClient(h, baseUrl);
     }
 
-    public async Task<List<FortiCert>> ListLocalCertsAsync(string? vdom)
+    public async Task<List<FortiCert>> ListAvailableCertificatesAsync(string? vdom)
     {
-        var json = await _http.GetStringAsync(Url("/api/v2/cmdb/vpn.certificate/local", null, vdom));
-        using var doc = JsonDocument.Parse(json);
-
+        using var resp = await _http.GetAsync(Url("/api/v2/monitor/system/available-certificates", null, vdom));
+        if (!resp.IsSuccessStatusCode)
+            throw new Exception($"Certificate inventory failed: {(int)resp.StatusCode} {await resp.Content.ReadAsStringAsync()}");
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
         var list = new List<FortiCert>();
         if (!doc.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
             return list;
 
         foreach (var el in results.EnumerateArray())
         {
-            // Skip Factory Certificates
-            var source = el.TryGetProperty("source", out var s) ? s.GetString() : null;
-            if (String.Equals(source, "factory", StringComparison.OrdinalIgnoreCase)) continue;
-
-            var name = el.TryGetProperty("name", out var n) ? n.GetString() : null;
+            var name = GetString(el, "name");
             if (string.IsNullOrWhiteSpace(name)) continue;
-
-            var vdomlc = vdom; // VDom to use for local cert retrieval, null for global certs
-
-            // Check if global or VDOM certificate
-            var range = el.TryGetProperty("range", out var r) ? r.GetString() : null;
-            if (String.Equals(range, "global", StringComparison.OrdinalIgnoreCase)) vdomlc = null;
-
-            // Retrieve full certificate details to get the PEM content and parse it
-            var cert = await GetLocalCertAsync(name!, vdomlc);
-            if (cert != null) list.Add(cert);
+            var exists = GetBool(el, "exists", true);
+            var subjectCn = string.Empty;
+            if (el.TryGetProperty("subject", out var subject) && subject.ValueKind == JsonValueKind.Object)
+                subjectCn = GetString(subject, "CN");
+            list.Add(new FortiCert(
+                name, subjectCn,
+                FromUnix(el, "valid_from"), FromUnix(el, "valid_to"),
+                GetString(el, "fingerprint"), GetString(el, "serial_number"), GetString(el, "issuer_raw"),
+                GetString(el, "source"), GetString(el, "range"), exists,
+                GetBool(el, "is_ca"), GetBool(el, "is_local_ca_cert"),
+                GetString(el, "type"), GetString(el, "status")));
         }
         return list;
     }
 
-    public async Task<FortiCert?> GetLocalCertAsync(string name, string? vdom)
-    {
-        try
-        {
-            var url = "";
-            if (string.IsNullOrWhiteSpace(vdom))  {
-                // Global certificates can not be viewed in vpn-certificate
-                url = Url($"/api/v2/cmdb/certificate/local/{Uri.EscapeDataString(name)}", null, null);
-            }  else
-            {
-                url = Url($"/api/v2/cmdb/vpn.certificate/local/{Uri.EscapeDataString(name)}", null, vdom);
-            }
+    public async Task<List<FortiCert>> ListLocalCertsAsync(string? vdom) =>
+        (await ListAvailableCertificatesAsync(vdom))
+            .Where(c => c.Exists && !c.IsCa && !c.IsLocalCa &&
+                        c.Type.Equals("local-cer", StringComparison.OrdinalIgnoreCase) &&
+                        c.Source.Equals("user", StringComparison.OrdinalIgnoreCase))
+            .ToList();
 
-            var resp = await _http.GetAsync(url);
-            if (!resp.IsSuccessStatusCode)
-            {
-                Logger.Warn($"Get cert meta skipped for '{name}': {(int)resp.StatusCode} {resp.ReasonPhrase}");
-                return null;
-            }
+    public async Task<FortiCert?> GetLocalCertAsync(string name, string? vdom) =>
+        (await ListAvailableCertificatesAsync(vdom)).FirstOrDefault(c =>
+            c.Exists && c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-            if (!doc.RootElement.TryGetProperty("results", out var results))
-            {
-                Logger.Warn($"Get cert meta skipped for '{name}': missing 'results'");
-                return null;
-            }
+    private static string GetString(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? string.Empty : string.Empty;
 
-            var obj = results.ValueKind switch
-            {
-                JsonValueKind.Object => results,
-                JsonValueKind.Array when results.GetArrayLength() > 0 => results[0],
-                _ => default
-            };
+    private static bool GetBool(JsonElement element, string property, bool defaultValue = false) =>
+        !element.TryGetProperty(property, out var value) ? defaultValue : value.ValueKind == JsonValueKind.True;
 
-            if (obj.ValueKind == JsonValueKind.Undefined)
-            {
-                Logger.Warn($"Get cert meta skipped for '{name}': unexpected 'results' shape");
-                return null;
-            }
-
-            if (!obj.TryGetProperty("certificate", out var certProp) || certProp.ValueKind != JsonValueKind.String)
-            {
-                Logger.Warn($"Get cert meta skipped for '{name}': 'certificate' field missing");
-                return null;
-            }
-
-            var pem = certProp.GetString();
-            if (string.IsNullOrWhiteSpace(pem))
-            {
-                Logger.Warn($"Get cert meta skipped for '{name}': 'certificate' field empty");
-                return null;
-            }
-            const string begin = "-----BEGIN CERTIFICATE-----";
-            const string end = "-----END CERTIFICATE-----";
-            var i = pem!.IndexOf(begin, StringComparison.Ordinal);
-            var j = pem.IndexOf(end, StringComparison.Ordinal);
-            if (i < 0 || j < 0 || j <= i)
-            {
-                if (!name.StartsWith("Fortinet_", StringComparison.OrdinalIgnoreCase))
-                    Logger.Warn($"Get cert meta skipped for '{name}': invalid PEM");
-                return null;
-            }
-
-            var b64 = pem[(i + begin.Length)..j].Replace("\r", "").Replace("\n", "").Trim();
-            using var x509 = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(b64));
-            var cn = x509.GetNameInfo(X509NameType.DnsName, false);
-            if (string.IsNullOrWhiteSpace(cn))
-                cn = x509.GetNameInfo(X509NameType.SimpleName, false);
-
-            var validToUtc = x509.NotAfter.ToUniversalTime();
-
-            var issuerCn = string.Empty;
-            var issuerO = string.Empty;
-            var issuer = new X500DistinguishedName(x509.Issuer);
-            var parts = issuer.Name.Split(',', StringSplitOptions.TrimEntries);
-
-            foreach (var part in parts)
-            {
-                if (part.StartsWith("CN=", StringComparison.OrdinalIgnoreCase))
-                    issuerCn = part[3..];
-                else if (part.StartsWith("O=", StringComparison.OrdinalIgnoreCase))
-                    issuerO = part[2..];
-            }
-
-            return new FortiCert(name, cn ?? x509.Subject, validToUtc, issuerCn, issuerO);
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"Get cert meta skipped for '{name}': {ex.Message}");
-            return null;
-        }
-    }
+    private static DateTime FromUnix(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) && value.TryGetInt64(out var seconds)
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime : DateTime.MinValue;
 
     public async Task ImportLocalCertAsync(string? vdom, string mkey, string pfxPass, byte[] pfxBytes)
     {
@@ -202,6 +132,7 @@ internal sealed class FortiClient
 
     public async Task<int> RebindAutoAsync(string? vdom, string oldSlotName, string newSlotName)
     {
+        if (oldSlotName.Equals(newSlotName, StringComparison.OrdinalIgnoreCase)) return 0;
         var refs = await FindUsageAsync(vdom, oldSlotName);
         if (refs.Count == 0) return 0;
 
@@ -227,30 +158,50 @@ internal sealed class FortiClient
         return list.Count;
     }
 
-    public async Task ImportCaFromPfxAsync(string? vdom, string pfxPass, byte[] pfxBytes)
+    public async Task ImportCaFromPfxAsync(string? vdom, string pfxPass, byte[] pfxBytes, bool force)
     {
         var scope = string.IsNullOrEmpty(vdom) || vdom.Equals("root", StringComparison.OrdinalIgnoreCase) ? "global" : "vdom";
         var collection = X509CertificateLoader.LoadPkcs12Collection(pfxBytes, pfxPass, X509KeyStorageFlags.Exportable);
-
-        // Leaf = the one with private key
         var leaf = collection.Cast<X509Certificate2>().FirstOrDefault(c => c.HasPrivateKey);
         if (leaf is null) return;
 
-        foreach (var c in collection.Cast<X509Certificate2>())
-        {
-            if (c.Thumbprint == leaf.Thumbprint) continue;
+        var candidates = collection.Cast<X509Certificate2>()
+            .Where(c => !WindowsCertService.Sha256FingerprintsEqual(
+                WindowsCertService.GetSha256Fingerprint(c), WindowsCertService.GetSha256Fingerprint(leaf)))
+            .Where(IsCertificateAuthority)
+            .GroupBy(WindowsCertService.GetSha256Fingerprint, StringComparer.Ordinal)
+            .Select(g => g.First())
+            .ToList();
 
-            // Default: import intermediates, skip self-signed roots
-            if (c.SubjectName.RawData.SequenceEqual(c.IssuerName.RawData)) continue;
-            await ImportCaCertAsync(vdom, scope, c);
+        foreach (var ca in candidates)
+        {
+            var fingerprint = WindowsCertService.GetSha256Fingerprint(ca);
+            var inventory = await ListAvailableCertificatesAsync(vdom);
+            var exists = inventory.Any(c => c.Exists && (c.IsCa || c.IsLocalCa) &&
+                WindowsCertService.Sha256FingerprintsEqual(c.Fingerprint, fingerprint));
+            if (exists && !force)
+            {
+                Logger.Info($"CA certificate already present: {ca.Subject}; import skipped.");
+                continue;
+            }
+
+            var result = await ImportCaCertAsync(vdom, scope, ca);
+            var refreshed = await ListAvailableCertificatesAsync(vdom);
+            var verified = refreshed.Any(c => c.Exists && (c.IsCa || c.IsLocalCa) &&
+                WindowsCertService.Sha256FingerprintsEqual(c.Fingerprint, fingerprint));
+            if (!result.Success && result.ErrorCode != -328)
+                throw new Exception(result.Message);
+            if (!verified)
+                throw new Exception($"CA import verification failed for '{ca.Subject}'. {result.Message}");
+            Logger.Info($"CA certificate verified: {ca.Subject} / {fingerprint}");
         }
     }
 
     #region Internals
-    private async Task ImportCaCertAsync(string? vdom, string scope, X509Certificate2 caCert)
+    private async Task<(bool Success, int? ErrorCode, string Message)> ImportCaCertAsync(
+        string? vdom, string scope, X509Certificate2 caCert)
     {
         var der = caCert.Export(X509ContentType.Cert);
-
         using var ms = new MemoryStream();
         using (var jw = new Utf8JsonWriter(ms))
         {
@@ -260,23 +211,26 @@ internal sealed class FortiClient
             jw.WriteString("file_content", Convert.ToBase64String(der));
             jw.WriteEndObject();
         }
-
         using var content = new ByteArrayContent(ms.ToArray());
         content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-
-        var url = Url("/api/v2/monitor/vpn-certificate/ca/import", null, vdom);
-        var resp = await _http.PostAsync(url, content);
-
-        if (!resp.IsSuccessStatusCode)
+        using var resp = await _http.PostAsync(Url("/api/v2/monitor/vpn-certificate/ca/import", null, vdom), content);
+        var body = await resp.Content.ReadAsStringAsync();
+        int? errorCode = null;
+        try
         {
-            var body = await resp.Content.ReadAsStringAsync();
-            Logger.Error($"Import CA certificate {caCert.Issuer} failed: {(int)resp.StatusCode} {body}");
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("error", out var error) && error.TryGetInt32(out var parsed))
+                errorCode = parsed;
         }
-        else
-        {
-            Logger.Info($"Intermediate certificate {caCert.Issuer} was imported successfully");
-        }
+        catch (JsonException) { }
+        var message = $"Import CA certificate {caCert.Subject} failed: {(int)resp.StatusCode} {body}";
+        if (!resp.IsSuccessStatusCode) Logger.Error(message);
+        else Logger.Info($"CA certificate {caCert.Subject} was imported successfully.");
+        return (resp.IsSuccessStatusCode, errorCode, message);
     }
+
+    private static bool IsCertificateAuthority(X509Certificate2 cert) =>
+        cert.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault()?.CertificateAuthority == true;
 
     private string Url(string path, string? query = null, string? vdom = null)
     {
