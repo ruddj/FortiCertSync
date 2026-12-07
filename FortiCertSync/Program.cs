@@ -1,4 +1,4 @@
-﻿using FortiCertSync;
+using FortiCertSync;
 using System.Globalization;
 using System.Text;
 
